@@ -1,0 +1,108 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  sebi-order-tracker: Serverless monitor for public SEBI enforcement order metadata.
+
+Parameters:
+  WebhookSsmParamName:
+    Type: String
+    Default: /sebi-tracker/webhook-url
+    Description: SSM Parameter Store SecureString name holding the alert webhook URL.
+  DryRun:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Set to 'true' to skip outbound webhook POSTs during smoke testing.
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures:
+      - x86_64
+    MemorySize: 256
+    Timeout: 30
+
+Resources:
+  StateBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  SebiOrderTrackerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: sebi_tracker.handler.lambda_handler
+      Description: Polls SEBI enforcement orders AJAX endpoint daily and alerts on unseen metadata.
+      Environment:
+        Variables:
+          SEBI_STATE_BUCKET: !Ref StateBucket
+          SEBI_STATE_KEY: seen_ids.json
+          SEBI_WEBHOOK_SSM_PARAM: !Ref WebhookSsmParamName
+          SEBI_MAX_PAGES: '2'
+          SEBI_DELAY_SECONDS: '2.0'
+          SEBI_TIMEOUT_SECONDS: '10.0'
+          SEBI_DRY_RUN: !Ref DryRun
+      Policies:
+        - Statement:
+            - Sid: StateBucketListForNoSuchKey
+              Effect: Allow
+              Action:
+                - s3:ListBucket
+              Resource: !GetAtt StateBucket.Arn
+              Condition:
+                StringEquals:
+                  s3:prefix:
+                    - seen_ids.json
+            - Sid: StateFileReadWrite
+              Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+              Resource: !Sub '${StateBucket.Arn}/seen_ids.json'
+            - Sid: ReadWebhookSecretFromSSM
+              Effect: Allow
+              Action:
+                - ssm:GetParameter
+              Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${WebhookSsmParamName}'
+            - Sid: DecryptSSMParameterViaSSMOnly
+              Effect: Allow
+              Action:
+                - kms:Decrypt
+              Resource: !Sub 'arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*'
+              Condition:
+                StringEquals:
+                  kms:ViaService: !Sub 'ssm.${AWS::Region}.amazonaws.com'
+      Events:
+        DailySebiSchedule:
+          Type: Schedule
+          Properties:
+            Name: sebi-order-tracker-daily
+            Description: Run daily at 12:30 UTC (18:00 IST) after SEBI publishing hours.
+            Schedule: cron(30 12 * * ? *)
+            Enabled: true
+
+  SebiTrackerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${SebiOrderTrackerFunction}'
+      RetentionInDays: 14
+
+Outputs:
+  FunctionName:
+    Description: Deployed Lambda function name
+    Value: !Ref SebiOrderTrackerFunction
+  StateBucketName:
+    Description: S3 bucket storing seen_ids.json
+    Value: !Ref StateBucket
+  LogGroupName:
+    Description: CloudWatch Log Group for structured JSON logs
+    Value: !Ref SebiTrackerLogGroup
